@@ -50,7 +50,7 @@ jobs:
     needs: detect
     if: needs.detect.outputs.tag != ''
     name: Build ${{ needs.detect.outputs.tag }}
-    runs-on: ${{ (needs.detect.outputs.fallback == 'true') && 'macos-15-intel' || 'macos-15' }}
+    runs-on: ${{ (needs.detect.outputs.fallback == 'true' || inputs.rebuild == true) && 'macos-15-intel' || 'macos-15' }}
     timeout-minutes: 40
     permissions:
       contents: read
