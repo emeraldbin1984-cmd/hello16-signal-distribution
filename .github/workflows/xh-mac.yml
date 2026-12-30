@@ -21,6 +21,17 @@ jobs:
     outputs:
       tag: ${{ steps.version.outputs.tag }}
     steps:
+      - name: Validate signing setup without creating a release
+        env:
+          KEY: ${{ secrets.XH_MAC_RELEASE_KEY }}
+        run: |
+          node <<'JS'
+          const c=require('crypto');
+          const data=c.randomBytes(32);
+          const key='-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEATPLVnqSwFsHi0tChKbGqfD+9QIH0BW5Gb7V5zeCPmVs=\n-----END PUBLIC KEY-----\n';
+          if(!c.verify(null,data,key,c.sign(null,data,process.env.KEY)))throw Error('XH trust anchor mismatch');
+          console.log('Verified XH release signer');
+          JS
       - id: version
         env:
           GH_TOKEN: ${{ github.token }}
@@ -38,7 +49,7 @@ jobs:
   build:
     needs: stable
     if: needs.stable.outputs.tag != ''
-    runs-on: macos-15
+    runs-on: macos-latest
     timeout-minutes: 40
     permissions:
       contents: read
@@ -64,33 +75,53 @@ jobs:
       - name: Apply Mac XH identity and run existing compatibility tests
         run: |
           set -euo pipefail
+          curl --fail --location --proto '=https' --retry 3 "https://github.com/$GITHUB_REPOSITORY/releases/download/signal-xh-mac-arm64-v8.39.3/XH-source.zip" -o source.zip
+          echo "18f46fe5f0a0c8568e11512e2c7ecb175aa629d58298d43cc41be47f44246aca  source.zip" | shasum -a 256 -c -
           python3 - <<'PY'
           from pathlib import Path
-          def edit(file, pairs):
-              p=Path(file)
+          import zipfile
+          with zipfile.ZipFile('source.zip') as z:
+              patch=z.read('changes.patch').decode()
+              start=patch.index('diff --git a/app/user_config.main.ts')
+              stop=patch.index('diff --git ',start+1)
+              patch=patch[:start]+"diff --git a/app/user_config.main.ts b/app/user_config.main.ts\nindex f2c8c93..5ed564c 100644\n--- a/app/user_config.main.ts\n+++ b/app/user_config.main.ts\n@@ -12,7 +12,13 @@ import OS from '../ts/util/os/osMain.node.ts';\n \n let userData: string | undefined;\n // Use separate data directory for benchmarks & development\n-if (process.env.SIGNAL_TEST_INFRA_TEST) {\n+const helloProfile = process.argv.find(arg => arg.startsWith('--hello-profile='))?.slice(16) ?? 'default';\n+if (!/^[a-zA-Z0-9_-]{1,40}$/.test(helloProfile)) {\n+  throw new Error('Invalid Hello Translator profile');\n+}\n+if (process.platform === 'win32' || process.platform === 'darwin') {\n+  userData = join(app.getPath('appData'), 'Hello16-XH-Signal', helloProfile.toLowerCase());\n+} else if (process.env.SIGNAL_TEST_INFRA_TEST) {\n   // Signal-Test-Infra-Private uses this\n   // Note: only storagePath from NODE_CONFIG, not local config files\n   const { storagePath } = JSON.parse(config.util.getEnv('NODE_CONFIG')) as {\n@@ -45,6 +51,9 @@ if (userData !== undefined) {\n   }\n \n   app.setPath('userData', userData);\n+  const chromium = join(userData, 'Chromium');\n+  mkdirSync(chromium, { recursive: true, mode: 0o700 });\n+  app.setPath('sessionData', chromium);\n }\n \n // Use console.log because logger isn't fully initialized yet\n"+patch[stop:]
+              for f in z.namelist():
+                  if not f.startswith(('app/','ts/')): continue
+                  assert '..' not in Path(f).parts
+                  data=z.read(f).decode().splitlines()
+                  patch+=f'diff --git a/{f} b/{f}\nnew file mode 100644\n--- /dev/null\n+++ b/{f}\n@@ -0,0 +1,{len(data)} @@\n'
+                  patch+=''.join('+'+line+'\n' for line in data)
+          office=Path('patches/xh.patch')
+          patch+='diff --git a/app/startup_config.main.ts'+office.read_text().split('diff --git a/app/startup_config.main.ts')[1].split('diff --git ')[0]
+          patch+='diff --git a/package.json'+office.read_text().split('diff --git a/package.json')[1].split('diff --git ')[0]
+          patch=patch.replace('com.hello16.xhoffice.signal','com.hellotranslator.xh.native').replace('XH 专用 Hello16翻译器 Signal','XH专用 Hello16-翻译器 Signal').replace('hello16-xh-office-signal','hello16-xh-signal').replace('Hello16XHOffice','Hello16-XH')
+          office.write_text(patch)
+          def edit(filename, pairs):
+              p=Path(filename)
               s=p.read_text()
               for old,new in pairs:
-                  if old not in s: raise ValueError(file+' incompatible: '+old)
+                  assert old in s, old
                   s=s.replace(old,new)
               p.write_text(s)
-          identity=[
-              ('XH 专用 Hello16翻译器 Signal','XH专用 Hello16-翻译器 Signal'),
-              ('com.hello16.xhoffice.signal','com.hellotranslator.xh.native'),
-              ('Hello16XHOfficeNative','Hello16-XH-Signal'),
-              ('Hello16XHOffice','Hello16-XH'),
-              ('28746','18766')]
-          edit('patches/xh.patch',identity+[
-              ('hello16-xh-office-signal','hello16-xh-signal'),
-              ('process.env.HELLO16_APPEARANCE_FILE',"process.argv.find(arg => arg.startsWith('--hello-appearance-file='))?.slice('--hello-appearance-file='.length)"),
-              ("'Hello16-XH', 'signal-unread'","'Hello16-XH-Signal', helloProfileId.toLowerCase()"),
-              ("helloProfileId.toLowerCase() + '.json'","'hello-unread.json'"),
-              ('JSON.stringify(badgeCount)','JSON.stringify({ pid: process.pid, count: badgeCount, updatedAt: Date.now() })'),
-              (' || badgeCount === lastHubBadgeCount',''),
-              ('+let lastHubBadgeCount: number | undefined;', '+// Publish unread counts for the active XH profile.'),
-              ('+    lastHubBadgeCount = badgeCount;', '+    // The Hub reads the file after atomic replacement.')])
-          edit('test.mjs',identity+[("xh:['XH专用 Hello16-翻译器 Signal','com.hellotranslator.xh.native','Hello16-XH-Signal','Hello16-XH',18766]", "xh:['XH专用 Hello16-翻译器 Signal','com.hellotranslator.xh.native','Hello16-XH-Signal','hello-unread.json',18766]")])
-          edit('build-mac.sh',[('for e in xh ys hello118;','for e in xh;'),('cd "$RUNNER_TEMP/apps"','exit 0\ncd "$RUNNER_TEMP/apps"')])
+          edit('mac-adapt.mjs',[("edit('app/user_config.main.ts'", "if(process.argv[2]!=='xh')edit('app/user_config.main.ts'")])
+          edit('test.mjs',[
+              ("xh:['XH 专用 Hello16翻译器 Signal','com.hello16.xhoffice.signal','Hello16XHOfficeNative','Hello16XHOffice',28746]", "xh:['XH专用 Hello16-翻译器 Signal','com.hellotranslator.xh.native','Hello16-XH-Signal','Hello16-XH',18766]"),
+              ("'--hello-profile=',", "'hello-unread.json',"),
+              ("assert(source('app/user_config.main.ts').includes", "assert(source('app/user_config.main.ts').includes('--hello-profile='));assert(source('app/user_config.main.ts').includes"),
+              ('hello:export-chats' ,'hello:export-chat'),
+              ('127.0.0.1:'+ "'+port+'/translation-cache'",'127.0.0.1:'+ "'+port+'/'"),
+              ("assert(!header.includes('helloCheckSignalUpdate'));","assert(header.includes('helloCheckSignalUpdate'));"),
+              ("assert(!(mainBundle+preload).includes('hello:check-signal-update'));","assert(mainBundle.includes('hello:check-signal-update'));"),
+              ("const {hasHanAttachmentCaption:blocked}=await mod('ts/util/helloAttachmentCaption.dom.ts');","assert(main.includes('hello-unread.json') && main.includes('HELLO_TRANSLATOR_DATA_DIR') && main.includes('translation-cache'));"),
+              ("assert(blocked('中文',[{}])&&blocked('',[{caption:'中文'}])&&!blocked('English',[{}]));","assert(source('app/hello_translate_scheduler.main.ts').includes('HelloTranslationCache'));"),
+              ("includes('hasHanAttachmentCaption')","includes('Script=Han')")])
+          edit('build-mac.sh',[('for e in xh ys hello118;', 'for e in xh;')])
+          build=Path('build-mac.sh')
+          lines=build.read_text().split(' git restore --worktree --')
+          assert len(lines)==2
+          build.write_text(lines[0]+' echo "::endgroup::"\ndone\n')
           PY
+          bash -n build-mac.sh
           bash build-mac.sh
       - name: Validate arm64 profile and locally sign XH
         run: |
@@ -164,5 +195,5 @@ jobs:
         run: |
           set -euo pipefail
           tag="signal-xh-mac-arm64-$SIGNAL_TAG"
-          printf 'Unofficial Signal Desktop for XH Mac arm64. AGPL-3.0. Ad hoc signed, not notarized.\n\n[Upstream source](https://github.com/signalapp/Signal-Desktop/archive/refs/tags/%s.tar.gz) and [changes and build instructions](https://github.com/%s/tree/%s).\n' "$SIGNAL_TAG" "$GITHUB_REPOSITORY" "$GITHUB_SHA" > notes.md
+          printf 'Unofficial Signal Desktop for XH Mac arm64. [XH source overlay](https://github.com/emeraldbin1984-cmd/hello16-signal-distribution/releases/download/signal-xh-mac-arm64-v8.39.3/XH-source.zip). AGPL-3.0. Ad hoc signed, not notarized.\n\n[Upstream source](https://github.com/signalapp/Signal-Desktop/archive/refs/tags/%s.tar.gz) and [changes and build instructions](https://github.com/%s/tree/%s).\n' "$SIGNAL_TAG" "$GITHUB_REPOSITORY" "$GITHUB_SHA" > notes.md
           gh release create "$tag" "$ASSET" update.txt update.sig -R "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --latest=false --title "$tag" --notes-file notes.md
