@@ -13,13 +13,16 @@ const now=new Date(),month=now.toISOString().slice(0,7);
 const mac=env.PLATFORM==='mac';
 const max=mac?120:300, reserve=mac?40:60;
 const history=await get('actions/workflows/'+(mac?'mac':'signal')+'.yml/runs?per_page=100&branch=main',true);
-let count=0,seen=false;
+const published=(await get('releases?per_page=30',true)).some(item=>!item.draft&&!item.prerelease&&item.tag_name==='signal-'+(mac?'mac-arm64':'win64')+'-'+r.tag_name);
+let count=0,seen=published;
 for(const run of history.workflow_runs){
  if(String(run.id)===env.GITHUB_RUN_ID)continue;
  if(run.created_at.slice(0,7)!==month && (seen || count>0))break;
  const jobs=await get('actions/runs/'+run.id+'/jobs?filter=all&per_page=100',true);
  for(const job of jobs.jobs){
   if(!/^Build v[0-9]+\.[0-9]+\.[0-9]+$/.test(job.name)||job.conclusion==='skipped')continue;
+  // An unassigned runner consumed no compute and ran no compatibility checks.
+  if(!job.runner_id && job.steps?.length===0 && ['cancelled','failure','timed_out'].includes(job.conclusion))continue;
   if(job.name==='Build '+r.tag_name) seen=true;
   if(run.created_at.startsWith(month)){
    const duration=Date.parse(job.completed_at)-Date.parse(job.started_at);
