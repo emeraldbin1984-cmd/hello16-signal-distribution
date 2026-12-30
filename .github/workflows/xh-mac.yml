@@ -1,0 +1,168 @@
+name: XH Mac Signal updates
+on:
+  schedule:
+    - cron: '17 5 * * *'
+  workflow_dispatch:
+    inputs:
+      test:
+        description: Build and verify without publishing
+        type: boolean
+        default: true
+permissions: {}
+concurrency:
+  group: xh-private-mac-signal
+  cancel-in-progress: false
+jobs:
+  stable:
+    if: github.ref == 'refs/heads/main' && vars.MAC_CI_ENABLED == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      tag: ${{ steps.version.outputs.tag }}
+    steps:
+      - id: version
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TEST: ${{ inputs.test }}
+        run: |
+          set -euo pipefail
+          gh api repos/signalapp/Signal-Desktop/releases/latest > stable.json
+          tag=$(jq -er 'select(.draft==false and .prerelease==false) | .tag_name' stable.json)
+          [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          if [[ "$TEST" != true ]]; then
+            gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" --jq '.[].tag_name' > published
+            if grep -Fxq "signal-xh-mac-arm64-$tag" published; then echo "Already published $tag"; exit 0; fi
+          fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+  build:
+    needs: stable
+    if: needs.stable.outputs.tag != ''
+    runs-on: macos-15
+    timeout-minutes: 40
+    permissions:
+      contents: read
+    env:
+      SIGNAL_TAG: ${{ needs.stable.outputs.tag }}
+      CI: 'true'
+      SIGNAL_ENV: production
+      CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - id: source
+        run: |
+          set -euo pipefail
+          git clone -q --depth=1 --branch "$SIGNAL_TAG" https://github.com/signalapp/Signal-Desktop.git "$RUNNER_TEMP/sg"
+          cd "$RUNNER_TEMP/sg"
+          node -e 'const p=require("./package.json");if("v"+p.version!==process.env.SIGNAL_TAG||!/^\d+\.\d+\.\d+$/.test(p.devEngines.runtime.version))throw Error("Unexpected Signal version");console.log("node="+p.devEngines.runtime.version)' >> "$GITHUB_OUTPUT"
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
+        with:
+          node-version: ${{ steps.source.outputs.node }}
+          package-manager-cache: false
+      - name: Apply Mac XH identity and run existing compatibility tests
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+          def edit(file, pairs):
+              p=Path(file)
+              s=p.read_text()
+              for old,new in pairs:
+                  if old not in s: raise ValueError(file+' incompatible: '+old)
+                  s=s.replace(old,new)
+              p.write_text(s)
+          identity=[
+              ('XH 专用 Hello16翻译器 Signal','XH专用 Hello16-翻译器 Signal'),
+              ('com.hello16.xhoffice.signal','com.hellotranslator.xh.native'),
+              ('Hello16XHOfficeNative','Hello16-XH-Signal'),
+              ('Hello16XHOffice','Hello16-XH'),
+              ('28746','18766')]
+          edit('patches/xh.patch',identity+[
+              ('hello16-xh-office-signal','hello16-xh-signal'),
+              ('process.env.HELLO16_APPEARANCE_FILE',"process.argv.find(arg => arg.startsWith('--hello-appearance-file='))?.slice('--hello-appearance-file='.length)"),
+              ("'Hello16-XH', 'signal-unread'","'Hello16-XH-Signal', helloProfileId.toLowerCase()"),
+              ("helloProfileId.toLowerCase() + '.json'","'hello-unread.json'"),
+              ('JSON.stringify(badgeCount)','JSON.stringify({ pid: process.pid, count: badgeCount, updatedAt: Date.now() })'),
+              (' || badgeCount === lastHubBadgeCount',''),
+              ('+let lastHubBadgeCount: number | undefined;', '+// Publish unread counts for the active XH profile.'),
+              ('+    lastHubBadgeCount = badgeCount;', '+    // The Hub reads the file after atomic replacement.')])
+          edit('test.mjs',identity+[("xh:['XH专用 Hello16-翻译器 Signal','com.hellotranslator.xh.native','Hello16-XH-Signal','Hello16-XH',18766]", "xh:['XH专用 Hello16-翻译器 Signal','com.hellotranslator.xh.native','Hello16-XH-Signal','hello-unread.json',18766]")])
+          edit('build-mac.sh',[('for e in xh ys hello118;','for e in xh;'),('cd "$RUNNER_TEMP/apps"','exit 0\ncd "$RUNNER_TEMP/apps"')])
+          PY
+          bash build-mac.sh
+      - name: Validate arm64 profile and locally sign XH
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/apps"
+          bundle="xh/XH专用 Hello16-翻译器 Signal.app"
+          plist="$bundle/Contents/Info.plist"
+          [[ "$(plutil -extract CFBundleIdentifier raw "$plist")" == com.hellotranslator.xh.native ]]
+          [[ "$(plutil -extract CFBundleShortVersionString raw "$plist")" == "${SIGNAL_TAG#v}" ]]
+          [[ "$(plutil -extract CFBundleExecutable raw "$plist")" == "XH专用 Hello16-翻译器 Signal" ]]
+          cat > rights.plist <<'PLIST'
+          <plist version="1.0"><dict>
+          <key>com.apple.security.cs.allow-jit</key><true/>
+          <key>com.apple.security.cs.allow-unsigned-executable-memory</key><true/>
+          <key>com.apple.security.cs.disable-library-validation</key><true/>
+          </dict></plist>
+          PLIST
+          codesign --deep --force --sign - --options runtime --entitlements rights.plist "$bundle"
+          codesign --verify --deep --strict "$bundle"
+          asset="Signal-${SIGNAL_TAG#v}-arm64.tar.xz"
+          COPYFILE_DISABLE=1 tar -cf - xh | xz -T2 -3 > "$GITHUB_WORKSPACE/$asset"
+          xz -t "$GITHUB_WORKSPACE/$asset"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: xh-mac
+          path: Signal-*-arm64.tar.xz
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
+  sign:
+    needs: [stable, build]
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      actions: read
+      contents: write
+    env:
+      SIGNAL_TAG: ${{ needs.stable.outputs.tag }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Check isolated archive
+        run: |
+          set -euo pipefail
+          [[ "$SIGNAL_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          version="${SIGNAL_TAG#v}"
+          asset="Signal-$version-arm64.tar.xz"
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts" > list.json
+          id=$(jq -er '.artifacts[] | select(.name=="xh-mac" and .expired==false) | .id' list.json)
+          digest=$(jq -er '.artifacts[] | select(.name=="xh-mac") | .digest' list.json)
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$id/zip" > file.zip
+          echo "${digest#sha256:}  file.zip" | sha256sum -c -
+          [[ "$(unzip -Z1 file.zip)" == "$asset" ]]
+          unzip -p file.zip "$asset" > "$asset"
+          printf '%s\n' xh-mac-arm64 "$version" "$asset" "$(sha256sum "$asset" | cut -d' ' -f1)" > update.txt
+          echo "ASSET=$asset" >> "$GITHUB_ENV"
+      - name: Sign and verify with the installed XH trust anchor
+        env:
+          KEY: ${{ secrets.XH_MAC_RELEASE_KEY }}
+        run: |
+          node <<'JS'
+          const fs=require('fs'),c=require('crypto');
+          const key='-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEATPLVnqSwFsHi0tChKbGqfD+9QIH0BW5Gb7V5zeCPmVs=\n-----END PUBLIC KEY-----\n';
+          const msg=fs.readFileSync('update.txt');
+          const sig=c.sign(null,msg,process.env.KEY);
+          if(!c.verify(null,msg,key,sig))throw Error('Incorrect XH signing key');
+          fs.writeFileSync('update.sig',sig.toString('base64'));
+          JS
+      - name: Publish only after a successful build and signature
+        if: inputs.test != true
+        run: |
+          set -euo pipefail
+          tag="signal-xh-mac-arm64-$SIGNAL_TAG"
+          printf 'Unofficial Signal Desktop for XH Mac arm64. AGPL-3.0. Ad hoc signed, not notarized.\n\n[Upstream source](https://github.com/signalapp/Signal-Desktop/archive/refs/tags/%s.tar.gz) and [changes and build instructions](https://github.com/%s/tree/%s).\n' "$SIGNAL_TAG" "$GITHUB_REPOSITORY" "$GITHUB_SHA" > notes.md
+          gh release create "$tag" "$ASSET" update.txt update.sig -R "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --latest=false --title "$tag" --notes-file notes.md
