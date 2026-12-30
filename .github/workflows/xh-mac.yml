@@ -18,7 +18,9 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: read
+      actions: read
     outputs:
+      fallback: ${{ steps.pool.outputs.fallback }}
       tag: ${{ steps.version.outputs.tag }}
     steps:
       - name: Validate signing setup without creating a release
@@ -46,10 +48,23 @@ jobs:
             if grep -Fxq "signal-xh-mac-arm64-$tag" published; then echo "Already published $tag"; exit 0; fi
           fi
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
+      - id: pool
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          url="repos/$GITHUB_REPOSITORY/actions/workflows/xh-mac.yml/runs?branch=main&per_page=15"
+          prev=$(gh api "$url" | jq -r --arg id "$GITHUB_RUN_ID" '[.workflow_runs[] | select((.id|tostring)!=$id and .conclusion=="failure")][0].id // empty' || true)
+          if [[ "$prev" =~ ^[0-9]+$ ]]; then
+            gh api "repos/$GITHUB_REPOSITORY/actions/runs/$prev/jobs" > prior.json || echo '{"jobs":[]}' > prior.json
+            if jq -e 'any(.jobs[]; (.labels|any(startswith("macos-"))) and (.runner_name//"")=="" and (.conclusion=="cancelled" or .conclusion=="failure") and (.steps|length)==0)' prior.json; then
+              echo "fallback=true" >> "$GITHUB_OUTPUT"
+            fi
+          fi
   build:
     needs: stable
     if: needs.stable.outputs.tag != ''
-    runs-on: macos-latest
+    runs-on: ${{ (needs.stable.outputs.fallback == 'true') && 'macos-15-intel' || 'macos-15' }}
     timeout-minutes: 40
     permissions:
       contents: read
@@ -122,6 +137,16 @@ jobs:
           build.write_text(lines[0]+' echo "::endgroup::"\ndone\n')
           PY
           bash -n build-mac.sh
+          if [[ "$(uname -m)" == x86_64 ]]; then
+            python3 - <<'PY'
+          from pathlib import Path
+          p=Path('build-mac.sh')
+          s=p.read_text()
+          assert 'Darwin arm64' in s and 'node node_modules/electron/install.js' in s
+          s=s.replace('Darwin arm64','Darwin x86_64').replace('node node_modules/electron/install.js','ELECTRON_INSTALL_ARCH=arm64 node node_modules/electron/install.js')
+          p.write_text(s)
+          PY
+          fi
           bash build-mac.sh
       - name: Validate arm64 profile and locally sign XH
         run: |
