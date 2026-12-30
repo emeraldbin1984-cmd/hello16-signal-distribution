@@ -2,7 +2,7 @@ import fs from 'node:fs';
 const env=process.env;
 async function get(path,local=false){
  const headers={'User-Agent':'hello16-signal-ci','Accept':'application/vnd.github+json'};
- if(local) headers.Authorization='Bearer '+env.GH_TOKEN;
+ headers.Authorization='Bearer '+env.GH_TOKEN;
  const res=await fetch('https://api.github.com/repos/'+(local?env.GITHUB_REPOSITORY:'signalapp/Signal-Desktop')+'/'+path,{headers,redirect:'error',signal:AbortSignal.timeout(15000)});
  if(!res.ok)throw Error('GitHub release/history query failed: '+res.status);
  return res.json();
@@ -32,3 +32,4 @@ const note=count+reserve>max?'Monthly build cap reached':seen&&env.FORCE!=='true
 console.log(r.tag_name,note,'Used minutes / ceiling:',count,max);
 fs.appendFileSync(env.GITHUB_STEP_SUMMARY,'Signal '+r.tag_name+' — '+note+'\n');
 if(count+reserve<=max&&(!seen||env.FORCE==='true'))fs.appendFileSync(env.GITHUB_OUTPUT,'tag='+r.tag_name+'\n');
+
