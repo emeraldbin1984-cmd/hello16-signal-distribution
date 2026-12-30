@@ -10,7 +10,7 @@ on:
         default: false
 permissions: {}
 concurrency:
-  group: hello16-mac
+  group: hello16-mac-15
   cancel-in-progress: false
 jobs:
   detect:
@@ -36,7 +36,7 @@ jobs:
     needs: detect
     if: needs.detect.outputs.tag != ''
     name: Build ${{ needs.detect.outputs.tag }}
-    runs-on: macos-26
+    runs-on: macos-15
     timeout-minutes: 40
     permissions:
       contents: read
@@ -73,4 +73,5 @@ jobs:
           if-no-files-found: error
           retention-days: 1
           compression-level: 0
+
 
