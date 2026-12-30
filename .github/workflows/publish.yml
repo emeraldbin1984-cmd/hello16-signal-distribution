@@ -46,7 +46,11 @@ jobs:
           version=${BASH_REMATCH[1]}
           gh api "repos/$r/actions/runs/$RUN/jobs" | jq -e --arg j "Build v$version" 'any(.jobs[]; .name==$j and .conclusion=="success")'
           tag="signal-$platform-v$version"
-          if gh release view "$tag" -R "$r" >/dev/null 2>&1; then echo "Already published"; exit 0; fi
+          if gh release view "$tag" -R "$r" >/dev/null 2>&1; then
+            if [[ "$platform" != mac-arm64 ]]; then echo "Already published"; exit 0; fi
+            echo "Existing Mac release: verify candidate only, keep the installed release intact"
+            echo "VERIFY_ONLY=true" >> "$GITHUB_ENV"
+          fi
           id=$(jq -r '.artifacts[0].id' artifacts.json)
           digest=$(jq -r '.artifacts[0].digest' artifacts.json)
           gh api "repos/$r/actions/artifacts/$id/zip" > candidate.zip
@@ -65,9 +69,19 @@ jobs:
         env:
           RELEASE_KEY: ${{ secrets.SIGNAL_RELEASE_KEY }}
         run: |
-          node -e 'const fs=require("node:fs"),crypto=require("node:crypto");fs.writeFileSync("update.sig",crypto.sign(null,fs.readFileSync("update.txt"),process.env.RELEASE_KEY).toString("base64"))'
+          node <<'JS'
+          const fs=require('node:fs'),c=require('node:crypto');
+          const data=fs.readFileSync('update.txt');
+          const signature=c.sign(null,data,process.env.RELEASE_KEY);
+          if(data.toString().startsWith('mac-arm64\n')){
+            const anchor=c.createPublicKey({format:'der',type:'spki',key:Buffer.from('MCowBQYDK2VwAyEAVbCi+PFgRmSgGrcHSuDOFERnbjj36AL6/Q/aQk6Ifu0=','base64')});
+            if(!c.verify(null,data,anchor,signature))throw Error('YS and Hello118 release key mismatch');
+            console.log('Verified Ed25519 metadata using the installed YS and Hello118 key');
+          }
+          fs.writeFileSync('update.sig',signature.toString('base64'));
+          JS
       - name: Publish the binary and corresponding source links
-        if: env.asset != ''
+        if: env.asset != '' && env.VERIFY_ONLY != 'true'
         run: |
           printf 'Unofficial modified Signal Desktop. AGPLv3. Mac builds are unsigned test candidates.\n\nCorresponding source (both parts required)\n- [Upstream Signal Desktop](https://github.com/signalapp/Signal-Desktop/archive/refs/tags/v%s.tar.gz)\n- [Modifications and build instructions](https://github.com/%s/tree/%s)\n\n[Build checks](https://github.com/%s/actions/runs/%s)\n' "$version" "$GITHUB_REPOSITORY" "$sha" "$GITHUB_REPOSITORY" "$RUN" > notes.md
           gh release create "$tag" "$asset" update.txt update.sig --repo "$GITHUB_REPOSITORY" --target "$sha" --latest=false --title "$tag" --notes-file notes.md
