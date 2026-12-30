@@ -153,6 +153,21 @@ jobs:
           p.write_text(s)
           PY
           fi
+          # Signal uses the Xcode 26 icon compiler on both Mac runner pools.
+          export DEVELOPER_DIR="$(python3 - <<'PY'
+          from pathlib import Path
+          import re
+          choices=[]
+          for app in Path('/Applications').glob('Xcode_*.app'):
+              m=re.fullmatch(r'Xcode_(26(?:[.][0-9]+)*)[.]app',app.name)
+              if m: choices.append((tuple(map(int,m[1].split('.'))),app))
+          if not choices: raise SystemExit('Xcode 26 required for the Signal asset catalog')
+          print(max(choices)[1]/'Contents/Developer')
+          PY
+          )"
+          test -d "$DEVELOPER_DIR"
+          xcodebuild -version
+          xcrun actool --version
           bash build-mac.sh
       - name: Validate arm64 profile and locally sign XH
         run: |
