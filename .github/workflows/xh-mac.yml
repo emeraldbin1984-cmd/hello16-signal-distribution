@@ -64,7 +64,7 @@ jobs:
   build:
     needs: stable
     if: needs.stable.outputs.tag != ''
-    runs-on: ${{ (needs.stable.outputs.fallback == 'true') && 'macos-15-intel' || 'macos-15' }}
+    runs-on: ${{ (needs.stable.outputs.fallback == 'true' || inputs.test == true) && 'macos-15-intel' || 'macos-15' }}
     timeout-minutes: 40
     permissions:
       contents: read
@@ -107,6 +107,12 @@ jobs:
                   patch+=f'diff --git a/{f} b/{f}\nnew file mode 100644\n--- /dev/null\n+++ b/{f}\n@@ -0,0 +1,{len(data)} @@\n'
                   patch+=''.join('+'+line+'\n' for line in data)
           office=Path('patches/xh.patch')
+          # Reuse upstream-compatible type exports from the shared stable patch.
+          mock='diff --git a/packages/mock-server/src/index.ts'
+          patch+=mock+office.read_text().split(mock)[1].split('diff --git ')[0]
+          unused="+import { join } from 'node:path';\n+\n+type Appearance ="
+          assert patch.count(unused)==1
+          patch=patch.replace(unused,"+// Follow the Hub appearance preference.\n+\n+type Appearance =")
           patch+='diff --git a/app/startup_config.main.ts'+office.read_text().split('diff --git a/app/startup_config.main.ts')[1].split('diff --git ')[0]
           patch+='diff --git a/package.json'+office.read_text().split('diff --git a/package.json')[1].split('diff --git ')[0]
           patch=patch.replace('com.hello16.xhoffice.signal','com.hellotranslator.xh.native').replace('XH 专用 Hello16翻译器 Signal','XH专用 Hello16-翻译器 Signal').replace('hello16-xh-office-signal','hello16-xh-signal').replace('Hello16XHOffice','Hello16-XH')
