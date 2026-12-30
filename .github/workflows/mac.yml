@@ -1,0 +1,76 @@
+name: Signal Mac arm64 compatibility
+on:
+  schedule:
+    - cron: '53 3 * * *'
+  workflow_dispatch:
+    inputs:
+      rebuild:
+        description: Rebuild even if this release has already been attempted
+        type: boolean
+        default: false
+permissions: {}
+concurrency:
+  group: hello16-mac
+  cancel-in-progress: false
+jobs:
+  detect:
+    if: github.repository == 'emeraldbin1984-cmd/hello16-signal-distribution' && vars.MAC_CI_ENABLED == 'true' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    permissions:
+      actions: read
+      contents: read
+    outputs:
+      tag: ${{ steps.check.outputs.tag }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PLATFORM: mac
+          FORCE: ${{ inputs.rebuild }}
+        run: node detect.mjs
+  build:
+    needs: detect
+    if: needs.detect.outputs.tag != ''
+    name: Build ${{ needs.detect.outputs.tag }}
+    runs-on: macos-26
+    timeout-minutes: 40
+    permissions:
+      contents: read
+    env:
+      SIGNAL_TAG: ${{ needs.detect.outputs.tag }}
+      CI: 'true'
+      SIGNAL_ENV: production
+      CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - name: Fetch official stable source without credentials
+        shell: bash
+        id: fetch
+        run: |
+          set -eu
+          [[ "$SIGNAL_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          git clone -q --depth=1 --branch "$SIGNAL_TAG" https://github.com/signalapp/Signal-Desktop.git "$RUNNER_TEMP/sg"
+          cd "$RUNNER_TEMP/sg"
+          node -e 'let p=require("./package.json");if("v"+p.version!==process.env.SIGNAL_TAG|| !/^\d+\.\d+\.\d+$/.test(p.devEngines.runtime.version))process.exit(1); console.log("node="+p.devEngines.runtime.version)' >> "$GITHUB_OUTPUT"
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
+        with:
+          node-version: ${{ steps.fetch.outputs.node }}
+          package-manager-cache: false
+      - name: Compile and test all three editions
+        shell: bash
+        run: bash build-mac.sh
+      - name: Unsigned candidates, retained for one day
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: hello16-${{ env.SIGNAL_TAG }}-mac-arm64
+          path: deliver/*.tar.xz
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
+

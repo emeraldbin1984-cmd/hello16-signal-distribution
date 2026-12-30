@@ -1,0 +1,1135 @@
+diff --git a/app/hello_signal_update.main.ts b/app/hello_signal_update.main.ts
+new file mode 100644
+index 0000000..0e3e21b
+--- /dev/null
++++ b/app/hello_signal_update.main.ts
+@@ -0,0 +1,106 @@
++import { execFile, spawn } from 'node:child_process';
++import { join } from 'node:path';
++import { cpSync, existsSync } from 'node:fs';
++import { promisify } from 'node:util';
++import { app, dialog, shell } from 'electron';
++import type { BrowserWindow } from 'electron';
++
++const run = promisify(execFile);
++let checking = false;
++
++export async function checkHelloSignalUpdate(window: BrowserWindow): Promise<void> {
++  if (process.platform !== 'win32') {
++    await dialog.showMessageBox(window, { message: '当前平台暂不支持自动更新 Signal。' });
++    return;
++  }
++  if (checking) return;
++  checking = true;
++  try {
++    const local = process.env.LOCALAPPDATA;
++    const system = process.env.SystemRoot;
++    if (!local || !system) throw new Error('Windows updater paths unavailable');
++    const bundledTools = join(process.resourcesPath, 'signal-update-tools');
++    const localTools = join(local, 'Hello118', 'Updater', 'hello118-signal-update-tools');
++    let tools = process.env.HELLO_TRANSLATOR_SIGNAL_UPDATER_ROOT ||
++      join(local, 'Hello118', 'Updater', 'tools');
++    if (existsSync(join(bundledTools, 'automatic-update.ps1'))) {
++      cpSync(bundledTools, localTools, { recursive: true, force: true });
++      tools = localTools;
++    }
++    const powershell = join(system, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
++    const switches = ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'RemoteSigned', '-File'];
++    const args = [...switches, join(tools, 'automatic-update.ps1'), '-CurrentVersion', app.getVersion()];
++    const { stdout: releaseOutput } = await run(powershell, [...args, '-CheckOnly'], { windowsHide: true });
++    const release = JSON.parse(releaseOutput.trim());
++    if (window.isDestroyed()) return;
++    if (release.available === false) {
++      await dialog.showMessageBox(window, { message: 'Signal is up to date.' });
++      return;
++    }
++    if (release.available !== true || !/^\d+\.\d+\.\d+$/.test(release.latest)) {
++      throw new Error('Invalid Signal release information');
++    }
++    const releaseUrl = 'https://github.com/signalapp/Signal-Desktop/releases/tag/v' + release.latest;
++    const choice = await dialog.showMessageBox(window, {
++      type: 'info',
++      message: 'Signal ' + release.latest + ' is available on GitHub.',
++      detail: 'Prepare a customized Signal-only update, or view the official release notes.',
++      buttons: ['Prepare update', 'View GitHub release', 'Later'],
++      defaultId: 0,
++      cancelId: 2,
++    });
++    if (choice.response === 1) {
++      await shell.openExternal(releaseUrl);
++      return;
++    }
++    if (choice.response !== 0) return;
++
++    const { stdout } = await run(powershell, args, { windowsHide: true });
++    const result = JSON.parse(stdout.trim());
++    if (window.isDestroyed()) return;
++    if (result.status !== 'candidate-ready' || !/^\d+\.\d+\.\d+$/.test(result.version) ||
++        !/^[a-f0-9]{64}$/i.test(result.sha256)) {
++      throw new Error('Signal update candidate was not verified');
++    }
++
++    if (result.functionalValidation !== true) {
++      await dialog.showMessageBox(window, {
++        type: 'info',
++        message: 'Signal ' + result.version + ' was prepared and is awaiting compatibility validation.',
++        detail: 'Continue using your current Signal until the customized update has been verified.',
++      });
++      return;
++    }
++
++    const { response } = await dialog.showMessageBox(window, {
++      type: 'question',
++      message: 'Install customized Signal ' + result.version + '?',
++      detail: 'Signal will close to apply the update. You can reopen it from HELLO-118.',
++      buttons: ['Install', 'Later'],
++      defaultId: 1,
++      cancelId: 1,
++    });
++    if (response !== 0) return;
++
++    const child = spawn(powershell, [
++      ...switches, join(tools, 'install-signal-candidate.ps1'),
++      '-ApprovedSha256', result.sha256, '-WaitForProcessId', String(process.pid),
++    ], { detached: true, windowsHide: true, stdio: 'ignore' });
++    await new Promise<void>((resolve, reject) => {
++      child.once('spawn', resolve);
++      child.once('error', reject);
++    });
++    child.unref();
++    app.quit();
++  } catch {
++    if (!window.isDestroyed()) {
++      await dialog.showMessageBox(window, {
++        type: 'error',
++        message: 'Could not prepare the Signal update.',
++        detail: 'See the logs under LocalAppData in Hello118/Updater/logs.',
++      });
++    }
++  } finally {
++    checking = false;
++  }
++}
+diff --git a/app/hello_translate_scheduler.main.ts b/app/hello_translate_scheduler.main.ts
+new file mode 100644
+index 0000000..85289f4
+--- /dev/null
++++ b/app/hello_translate_scheduler.main.ts
+@@ -0,0 +1,196 @@
++// SPDX-License-Identifier: AGPL-3.0-only
++
++type Job = {
++  key: string;
++  text: string;
++  target: string;
++  resolve: (value: string) => void;
++  reject: (reason: Error) => void;
++  expires: number;
++  preferAzure: boolean;
++  pendingKey: string;
++};
++
++const MAX_ACTIVE = 2;
++const MAX_CACHE = 10000;
++const MAX_CACHE_TEXT_LENGTH = 1024 * 1024;
++const MAX_QUEUE = 200;
++
++const cache = new Map<string, string>();
++let cachedTextLength = 0;
++const pending = new Map<string, Promise<string>>();
++const outgoing: Array<Job> = [];
++const incoming: Array<Job> = [];
++
++let active = 0;
++let unavailableUntil = 0;
++
++async function execute(job: Job): Promise<void> {
++  try {
++    if (Date.now() > job.expires) {
++      throw new Error('Translation queue timeout');
++    }
++
++    if (Date.now() < unavailableUntil) {
++      throw new Error('Translation service recovering');
++    }
++
++    const response = await fetch(
++      'http://127.0.0.1:8878/translate',
++      {
++        method: 'POST',
++        redirect: 'error',
++        signal: AbortSignal.timeout(Math.min(90000, Math.max(25000, job.text.length * 4))),
++        headers: {
++          'Content-Type': 'application/json',
++        },
++        body: JSON.stringify({
++          q: job.text,
++          source: job.target === 'zh' ? 'en' : 'zh-Hans',
++          target: job.target === 'zh' ? 'zh-Hans' : 'en',
++          format: 'text',
++          prefer_azure: job.preferAzure,
++        }),
++      }
++    );
++
++    if (!response.ok) {
++      throw new Error('Translation service unavailable');
++    }
++
++    const result: unknown = await response.json();
++
++    if (
++      !result ||
++      typeof result !== 'object' ||
++      !('valid' in result) || result.valid !== true ||
++      !('auto_send' in result) || result.auto_send !== false ||
++      !('translatedText' in result) ||
++      typeof result.translatedText !== 'string' ||
++      !result.translatedText.trim() ||
++      (job.target === 'en' && /\p{Script=Han}/u.test(result.translatedText))
++    ) {
++      throw new Error('Invalid translation response');
++    }
++
++    const previous = cache.get(job.key);
++    if (previous !== undefined) {
++      cache.delete(job.key);
++      cachedTextLength -= job.key.length + previous.length;
++    }
++    cache.set(job.key, result.translatedText);
++    cachedTextLength += job.key.length + result.translatedText.length;
++
++    while (cache.size > MAX_CACHE || cachedTextLength > MAX_CACHE_TEXT_LENGTH) {
++      const oldest = cache.entries().next().value;
++      if (oldest === undefined) break;
++      const [key, value] = oldest;
++      cache.delete(key);
++      cachedTextLength -= key.length + value.length;
++    }
++
++    job.resolve(result.translatedText);
++  } catch (error) {
++    if (
++      error instanceof TypeError ||
++      (error instanceof Error &&
++        ['TimeoutError', 'AbortError'].includes(error.name))
++    ) {
++      unavailableUntil = Date.now() + 5000;
++    }
++
++    job.reject(
++      error instanceof Error
++        ? error
++        : new Error('Translation failed')
++    );
++  } finally {
++    pending.delete(job.pendingKey);
++    active -= 1;
++    pump();
++  }
++}
++
++function pump(): void {
++  while (active < MAX_ACTIVE || (active === MAX_ACTIVE && incoming[0]?.preferAzure)) {
++    const job = active === MAX_ACTIVE ? incoming.shift() : outgoing.shift() ?? incoming.shift();
++
++    if (!job) return;
++
++    active += 1;
++    void execute(job);
++  }
++}
++
++export function smartTranslate(
++  text: string,
++  target: string,
++  preferAzure = false
++): Promise<string> {
++  if (target !== 'en' && target !== 'zh') {
++    return Promise.reject(
++      new Error('Unsupported translation language')
++    );
++  }
++
++  const key = `${target}:${text}`;
++
++  const cached = cache.get(key);
++
++  if (cached !== undefined) {
++    cache.delete(key);
++    cache.set(key, cached);
++    return Promise.resolve(cached);
++  }
++
++  const pendingKey = preferAzure ? `refresh:${key}` : key;
++  const existing = pending.get(pendingKey);
++
++  if (existing) return existing;
++
++  if (Date.now() < unavailableUntil) {
++    return Promise.reject(
++      new Error('Translation service recovering')
++    );
++  }
++
++  if (outgoing.length + incoming.length >= MAX_QUEUE) {
++    if (target === 'en' && incoming.length) {
++      const dropped = incoming.pop();
++      if (dropped) {
++        pending.delete(dropped.pendingKey);
++        dropped.reject(new Error('Translation deferred'));
++      }
++    } else {
++      return Promise.reject(
++        new Error('Translation queue full')
++      );
++    }
++  }
++
++  const promise = new Promise<string>((resolve, reject) => {
++    const job: Job = {
++      key,
++      text,
++      target,
++      resolve,
++      reject,
++      expires: Date.now() + 180000,
++      preferAzure,
++      pendingKey,
++    };
++
++    if (target === 'en') {
++      outgoing.push(job);
++    } else if (preferAzure) {
++      incoming.unshift(job);
++    } else {
++      incoming.push(job);
++    }
++  });
++
++  pending.set(pendingKey, promise);
++  pump();
++
++  return promise;
++}
+diff --git a/app/main.main.ts b/app/main.main.ts
+index b688c87..dd9a20d 100644
+--- a/app/main.main.ts
++++ b/app/main.main.ts
+@@ -1,2 +1,4 @@
++import { checkHelloSignalUpdate } from './hello_signal_update.main.js';
++import { smartTranslate } from './hello_translate_scheduler.main.js';
+ // Copyright 2017 Signal Messenger, LLC
+ // SPDX-License-Identifier: AGPL-3.0-only
+@@ -6,5 +8,6 @@ import { pathToFileURL } from 'node:url';
+ import * as os from 'node:os';
+ import fsExtra from 'fs-extra';
+-import { randomBytes } from 'node:crypto';
++import { open, rename, rm } from 'node:fs/promises';
++import { randomBytes, randomUUID } from 'node:crypto';
+ import { parseArgs } from 'node:util';
+ import { createParser } from 'dashdash';
+@@ -265,4 +268,149 @@ function showWindow() {
+ log.info('making app single instance');
+ const gotLock = app.requestSingleInstanceLock();
++if (gotLock) {
++  ipc.handle('hello:check-signal-update', async event => {
++    const mainWindow = getMainWindow();
++    if (!mainWindow || event.sender !== mainWindow.webContents ||
++        event.senderFrame !== event.sender.mainFrame) {
++      throw new Error('Unauthorized Signal update request');
++    }
++    await checkHelloSignalUpdate(mainWindow);
++  });
++  ipc.handle('hello:cached-chinese', async (event, texts: unknown) => {
++    if (event.sender !== getMainWindow()?.webContents || event.senderFrame !== event.sender.mainFrame ||
++        !Array.isArray(texts) || !texts.length || texts.length > 64 ||
++        texts.some(text => typeof text !== 'string' || !text.trim() || text.length > 30000) ||
++        texts.reduce((size, text) => size + text.length, 0) > 32000) {
++      throw new Error('Invalid cached translation request');
++    }
++    return loadCachedChinese(texts);
++  });
++  let exportingChats = false;
++  ipc.handle('hello:export-chats', async (event, conversationId: unknown) => {
++    const window = getMainWindow();
++    if (!window || event.sender !== window.webContents || event.senderFrame !== event.sender.mainFrame) {
++      throw new Error('Unauthorized Signal export request');
++    }
++    if (typeof conversationId !== 'string' || !conversationId || conversationId.length > 128) {
++      throw new Error('Invalid Signal conversation');
++    }
++    if (exportingChats) return;
++    exportingChats = true;
++    try {
++      const { canceled, filePath } = await dialog.showSaveDialog(window, {
++        title: '导出当前 Signal 聊天', defaultPath: 'HELLO-118-Signal-chat.txt',
++        filters: [{ name: 'TXT', extensions: ['txt'] }],
++      });
++      if (canceled || !filePath) return;
++      const temporary = filePath + '.' + randomUUID() + '.tmp';
++      let count = 0;
++      let cacheUnavailable = false;
++      try {
++        const file = await open(temporary, 'wx', 0o600);
++        try {
++          await file.writeFile('HELLO-118 Signal 聊天导出\n当前会话由旧到新\n\n');
++          let cursor: { receivedAt?: number; sentAt?: number; messageId?: string } = {};
++          for (;;) {
++            const page = await sql.sqlRead('getNewerMessagesByConversation', {
++              conversationId, includeStoryReplies: false, storyId: undefined,
++              limit: 100, ...cursor,
++            });
++            const last = page.at(-1);
++            if (!last) break;
++            if (last.id === cursor.messageId) throw new Error('Signal history did not advance');
++            cursor = { receivedAt: last.received_at, sentAt: last.sent_at, messageId: last.id };
++            const messages = page.filter(message =>
++              (message.type === 'incoming' || message.type === 'outgoing') &&
++              message.body?.trim() && !message.deletedForEveryone && !message.isViewOnce);
++            const cache = new Map<string, string>();
++            if (!cacheUnavailable) {
++              const texts = [...new Set(messages.flatMap(({ body }) =>
++                body && body.length <= 30000 && /\p{Script=Latin}/u.test(body) && !/\p{Script=Han}/u.test(body)
++                  ? [body] : []))];
++              try {
++                let start = 0;
++                while (start < texts.length) {
++                  let end = start;
++                  let size = 0;
++                  while (end - start < 64) {
++                    const text = texts[end];
++                    if (text === undefined || size + text.length > 32000) break;
++                    size += text.length;
++                    end += 1;
++                  }
++                  const batch = texts.slice(start, end);
++                  const found = await loadCachedChinese(batch);
++                  batch.forEach((text, index) => {
++                    const chinese = found[index];
++                    if (chinese) cache.set(text, chinese);
++                  });
++                  start = end;
++                }
++              } catch {
++                cacheUnavailable = true;
++              }
++            }
++            for (const message of messages) {
++              const text = message.body ?? '';
++              const chinese = cache.get(text);
++              const date = new Date(message.sent_at);
++              const timestamp = Number.isFinite(date.getTime()) ? date.toISOString() : '';
++              const direction = message.type === 'outgoing' ? '发出' : '';
++              const header = [timestamp, direction].filter(Boolean).join(' ');
++              await file.writeFile((header ? header + '\n' : '') + text +
++                (chinese ? '\n中文：' + chinese : '') + '\n\n');
++              count++;
++            }
++          }
++          if (cacheUnavailable) await file.writeFile('部分中文缓存无法读取。\n');
++        } finally {
++          await file.close();
++        }
++        await rename(temporary, filePath);
++      } finally {
++        await rm(temporary, { force: true });
++      }
++      await dialog.showMessageBox(window, {
++        type: 'info', message: `已导出 ${count} 条 Signal 消息。`,
++        detail: cacheUnavailable ? '部分中文缓存无法读取。' : undefined,
++      });
++    } finally {
++      exportingChats = false;
++    }
++  });
++  async function loadCachedChinese(texts: Array<string>): Promise<Array<string | null>> {
++    const response = await fetch('http://127.0.0.1:8878/translation-cache', {
++      method: 'POST',
++      redirect: 'error',
++      headers: { 'Content-Type': 'application/json' },
++      body: JSON.stringify({ texts, source: 'en', target: 'zh' }),
++      signal: AbortSignal.timeout(5000),
++    });
++    // Older engine components accept only 10,000 characters in cache batches.
++    // A translation request still consults their persistent cache before inference.
++    if (response.status === 400 && texts.some(text => text.length > 10000)) {
++      const short = texts.filter(text => text.length <= 10000);
++      const legacy = short.length ? await loadCachedChinese(short) : [];
++      let index = 0;
++      return texts.map(text => text.length > 10000 ? null : (legacy[index++] ?? null));
++    }
++    if (!response.ok) throw new Error('Translation cache unavailable');
++    const { results } = await response.json();
++    return results.map((item: { valid?: boolean; cache_hit?: boolean; auto_send?: boolean; translation?: unknown } | null) =>
++      item?.valid && item.cache_hit && item.auto_send === false && typeof item.translation === 'string'
++        ? item.translation : null
++    );
++  }
++  ipc.handle('hello:translate', async (event, text: unknown, target: unknown, preferAzure: unknown) => {
++    if (event.sender !== getMainWindow()?.webContents || event.senderFrame !== event.sender.mainFrame) {
++      throw new Error('Unauthorized translation request');
++    }
++    if (typeof text !== 'string' || !text.trim() || text.length > (target === 'zh' ? 30000 : 5000) ||
++        typeof target !== 'string' || !['en', 'zh'].includes(target)) {
++      throw new Error('Invalid translation request');
++    }
++    return smartTranslate(text, target, target === 'zh' && preferAzure === true);
++  });
++}
+ if (!gotLock) {
+   log.info('quitting; we are the second instance');
+@@ -335,4 +483,26 @@ type GetThemeSettingOptionsType = Readonly<{
+ }>;
+ 
++const helloAppearanceFile = process.env.HELLO16_APPEARANCE_FILE;
++function readHubAppearance(): ThemeSettingType | undefined {
++  if (!helloAppearanceFile) return undefined;
++  try {
++    const { theme } = JSON.parse(fsExtra.readFileSync(helloAppearanceFile, 'utf8'));
++    if (theme === 'system' || theme === 'light' || theme === 'dark') return theme;
++  } catch (error) {
++    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return 'system';
++  }
++  return undefined;
++}
++
++function syncHubAppearance(): void {
++  const theme = readHubAppearance();
++  if (!theme) return;
++  if (ephemeralConfig.get('theme-setting') !== theme) {
++    ephemeralConfig.set('theme-setting', theme);
++    getMainWindow()?.webContents.send('settings:update:themeSetting', theme);
++  }
++  nativeTheme.themeSource = theme;
++}
++
+ async function getThemeSetting({
+   ephemeralOnly = false,
+@@ -363,9 +533,8 @@ async function getResolvedThemeSetting(
+ ): Promise<ThemeType> {
+   const theme = await getThemeSetting(options);
++  nativeTheme.themeSource = theme;
+   if (theme === 'system') {
+     return nativeTheme.shouldUseDarkColors ? ThemeType.dark : ThemeType.light;
+   }
+-  // Set window theme from setting as early as possible
+-  nativeTheme.themeSource = theme;
+   return ThemeType[theme];
+ }
+@@ -2257,4 +2426,9 @@ electronProtocol.registerSchemesAsPrivileged([
+ let ready = false;
+ app.on('ready', async () => {
++  if (helloAppearanceFile) {
++    syncHubAppearance();
++    fsExtra.watchFile(helloAppearanceFile, { interval: 1000, persistent: false }, syncHubAppearance);
++    app.once('will-quit', () => fsExtra.unwatchFile(helloAppearanceFile, syncHubAppearance));
++  }
+   dns.setFallback(await getDNSFallback());
+   if (DISABLE_IPV6) {
+@@ -2617,8 +2791,24 @@ function setupMenu(options?: Partial<CreateTemplateOptionsType>) {
+     ...options,
+   };
+-  const template = createTemplate(
+-    menuOptions,
+-    getResolvedMessagesLocale().i18n
+-  );
++  const { i18n } = getResolvedMessagesLocale();
++  const template = createTemplate(menuOptions, i18n);
++  const optionalLabels = new Set([
++    i18n('icu:mainMenuCreateStickers'),
++    i18n('icu:goToReleaseNotes'),
++    i18n('icu:goToForums'),
++    i18n('icu:joinTheBeta'),
++  ]);
++
++  for (const group of template) {
++    if (!Array.isArray(group.submenu)) continue;
++    const items = group.submenu.filter(
++      item => !item.label || !optionalLabels.has(item.label)
++    );
++    group.submenu = items.filter((item, index) =>
++      item.type !== 'separator' ||
++      (index > 0 && index < items.length - 1 &&
++        items[index - 1]?.type !== 'separator')
++    );
++  }
+   const menu = Menu.buildFromTemplate(template);
+   Menu.setApplicationMenu(menu);
+@@ -2841,6 +3031,22 @@ if (!app.isDefaultProtocolClient('signalcaptcha')) {
+ }
+ 
+-ipc.on('set-badge-count', (_event: Electron.Event, badgeCount: number) => {
++const helloProfileId = process.argv.find(arg => arg.startsWith('--hello-profile='))?.slice(16);
++let lastHubBadgeCount: number | undefined;
++ipc.on('set-badge-count', (event: Electron.IpcMainEvent, badgeCount: number) => {
+   app.setBadgeCount(badgeCount);
++  if (event.sender !== getMainWindow()?.webContents || event.senderFrame !== event.sender.mainFrame ||
++      !helloProfileId || !/^[a-z0-9_-]{1,40}$/i.test(helloProfileId) ||
++      !Number.isSafeInteger(badgeCount) || badgeCount < 0 || badgeCount === lastHubBadgeCount) return;
++  const directory = join(app.getPath('appData'), 'Hello118', 'signal-unread');
++  const target = join(directory, helloProfileId.toLowerCase() + '.json');
++  const temporary = target + '.' + process.pid + '.tmp';
++  try {
++    fsExtra.mkdirSync(directory, { recursive: true });
++    fsExtra.writeFileSync(temporary, JSON.stringify({ pid: process.pid, count: badgeCount }), { mode: 0o600 });
++    fsExtra.renameSync(temporary, target);
++    lastHubBadgeCount = badgeCount;
++  } catch {
++    // A local Hub badge failure must never interrupt Signal notifications.
++  }
+ });
+ 
+diff --git a/app/startup_config.main.ts b/app/startup_config.main.ts
+index 9bfb58e..0adedcf 100644
+--- a/app/startup_config.main.ts
++++ b/app/startup_config.main.ts
+@@ -4,5 +4,4 @@
+ import { app } from 'electron';
+ 
+-import { packageJson } from '../ts/util/packageJson.main.ts';
+ import { createLogger } from '../ts/logging/log.std.ts';
+ import * as GlobalErrors from './global_errors.main.ts';
+@@ -16,5 +15,5 @@ GlobalErrors.addHandler();
+ process.umask(0o077);
+ 
+-export const AUMID = `org.whispersystems.${packageJson.name}`;
++export const AUMID = `com.hello118.signal`;
+ log.info('Set Windows Application User Model ID (AUMID)', {
+   AUMID,
+diff --git a/app/user_config.main.ts b/app/user_config.main.ts
+index f2c8c93..60f47ae 100644
+--- a/app/user_config.main.ts
++++ b/app/user_config.main.ts
+@@ -13,4 +13,8 @@ import OS from '../ts/util/os/osMain.node.ts';
+ let userData: string | undefined;
+ // Use separate data directory for benchmarks & development
++const helloProfile = process.argv.find(arg => arg.startsWith('--hello-profile='))?.slice(16) ?? 'default';
++if (!/^[a-zA-Z0-9_-]{1,40}$/.test(helloProfile)) {
++  throw new Error('Invalid HELLO-118 profile');
++}
+ if (process.env.SIGNAL_TEST_INFRA_TEST) {
+   // Signal-Test-Infra-Private uses this
+@@ -25,4 +29,6 @@ if (process.env.SIGNAL_TEST_INFRA_TEST) {
+     console.info('skipping user data override for test');
+   }
++} else if (process.platform === 'win32') {
++  userData = join(app.getPath('appData'), 'Hello118Signal', helloProfile.toLowerCase());
+ } else if (config.has('storagePath')) {
+   userData = String(config.get('storagePath'));
+diff --git a/package.json b/package.json
+index a9ea3b8..d82a59c 100644
+--- a/package.json
++++ b/package.json
+@@ -3,5 +3,5 @@
+   "private": true,
+   "name": "signal-desktop",
+-  "productName": "Signal",
++  "productName": "HELLO-118 Signal",
+   "description": "Private messaging from your desktop",
+   "desktopName": "signal.desktop",
+@@ -375,5 +375,5 @@
+   },
+   "build": {
+-    "appId": "org.whispersystems.signal-desktop",
++    "appId": "com.hello118.signal",
+     "mac": {
+       "artifactName": "${name}-mac-${arch}-${version}.${ext}",
+@@ -465,21 +465,6 @@
+     },
+     "win": {
+-      "signtoolOptions": {
+-        "certificateSubjectName": "Signal Messenger, LLC",
+-        "certificateSha1": "8D5E3CD800736C5E1FE459A1F5AA48287D4F6EC6",
+-        "publisherName": "Signal Messenger, LLC",
+-        "sign": "scripts/sign-windows.mts",
+-        "signingHashAlgorithms": [
+-          "sha256"
+-        ]
+-      },
+-      "artifactName": "${name}-win-${arch}-${version}.${ext}",
++      "artifactName": "Hello118-Native-${arch}-Setup.${ext}",
+       "icon": "build/icons/win/icon.ico",
+-      "publish": [
+-        {
+-          "provider": "generic",
+-          "url": "https://updates.signal.org/desktop"
+-        }
+-      ],
+       "releaseInfo": {
+         "vendor": {
+@@ -499,6 +484,6 @@
+     },
+     "nsis": {
+-      "deleteAppDataOnUninstall": true,
+-      "differentialPackage": true,
++      "deleteAppDataOnUninstall": false,
++      "differentialPackage": false,
+       "customNsisBinary": {
+         "url": "https://updates.signal.org/desktop/nsis/nsis-3.0.4.1.7z",
+@@ -566,15 +551,6 @@
+       ]
+     },
+-    "protocols": {
+-      "name": "sgnl-url-scheme",
+-      "schemes": [
+-        "sgnl",
+-        "signalcaptcha"
+-      ]
+-    },
+-    "artifactBuildCompleted": "scripts/artifact-build-completed.mts",
+     "afterSign": "scripts/after-sign.mts",
+     "afterPack": "scripts/after-pack.mts",
+-    "afterAllArtifactBuild": "scripts/after-all-artifact-build.mts",
+     "asar": {
+       "smartUnpack": false
+@@ -657,5 +633,6 @@
+       "!node_modules/tar",
+       "sticker-creator/dist/**"
+-    ]
++    ],
++    "publish": null
+   },
+   "volta": {
+diff --git a/packages/mock-server/src/index.ts b/packages/mock-server/src/index.ts
+index 0da7fa6..2e7d5e1 100644
+--- a/packages/mock-server/src/index.ts
++++ b/packages/mock-server/src/index.ts
+@@ -3,25 +3,25 @@
+ 
+ export { Group } from './api/group';
+-export { StorageState, StorageStateRecord } from './api/storage-state';
+-export { Server, Config } from './api/server';
++export { StorageState, type StorageStateRecord } from './api/storage-state';
++export { Server, type Config } from './api/server';
+ export {
+-  EncryptOptions,
++  type EncryptOptions,
+   PrimaryDevice,
+-  ReceiptOptions,
++  type ReceiptOptions,
+   ReceiptType,
+-  SyncReadMessage,
+-  SyncReadOptions,
+-  SyncSentOptions,
++  type SyncReadMessage,
++  type SyncReadOptions,
++  type SyncSentOptions,
+   EMPTY_DATA_MESSAGE,
+   EMPTY_GROUP_ACTIONS,
+ } from './api/primary-device';
+-export { DeviceCapability } from './data/capabilities';
+-export { Device, SingleUseKey } from './data/device';
+-export { VersionedProfile } from './data/profile';
+-export { EnvelopeType, ProfileFetch } from './server/base';
++export { type DeviceCapability } from './data/capabilities';
++export { Device, type SingleUseKey } from './data/device';
++export { type VersionedProfile } from './data/profile';
++export { EnvelopeType, type ProfileFetch } from './server/base';
+ export {
+   signalservice as Proto,
+   signaling as SignalingProto,
+ } from '../protos/compiled';
+-export { load as loadCertificates, Certificates } from './data/certificates';
++export { load as loadCertificates, type Certificates } from './data/certificates';
+ export { ServiceIdKind } from './types';
+diff --git a/ts/components/CompositionArea.dom.tsx b/ts/components/CompositionArea.dom.tsx
+index 4797a8f..497dc8d 100644
+--- a/ts/components/CompositionArea.dom.tsx
++++ b/ts/components/CompositionArea.dom.tsx
+@@ -431,4 +431,8 @@ export const CompositionArea = memo(function CompositionArea({
+       }
+ 
++      if (/[\p{Script=Han}\u3007]/u.test(message)) {
++        window.alert('草稿含有汉字。请修改后再手动发送。');
++        return false;
++      }
+       if (editedMessageId) {
+         sendEditedMessage(conversationId, {
+diff --git a/ts/components/HelloTranslate.dom.tsx b/ts/components/HelloTranslate.dom.tsx
+new file mode 100644
+index 0000000..9af61df
+--- /dev/null
++++ b/ts/components/HelloTranslate.dom.tsx
+@@ -0,0 +1,224 @@
++// SPDX-License-Identifier: AGPL-3.0-only
++import { useEffect, useRef, useState } from 'react';
++import type { JSX } from 'react';
++
++function enableHelloChatSelection(messageSelector: string, editorSelector: string) {
++  const isMessageText = (node: EventTarget | null | undefined) => {
++    const el = node instanceof Element ? node : node instanceof Node ? node.parentElement : null;
++    return Boolean(el?.closest(messageSelector) && !el.closest(editorSelector));
++  };
++  const readSelection = () => {
++    const selection = window.getSelection();
++    if (!selection?.rangeCount || selection.isCollapsed ||
++        !isMessageText(selection.anchorNode) || !isMessageText(selection.focusNode)) return null;
++    return selection.toString().trim() ? selection : null;
++  };
++  const style = document.createElement('style');
++  style.textContent = messageSelector.split(',').map(selector => {
++    selector = selector.trim();
++    return selector + ',' + selector + ' *';
++  }).join(',') + '{user-select:text!important;-webkit-user-select:text!important}';
++  const mount = () => (document.head || document.documentElement).append(style);
++  if (document.documentElement) mount();
++  else window.addEventListener('DOMContentLoaded', mount, { once: true });
++
++  window.addEventListener('selectstart', event => {
++    if (event.isTrusted && isMessageText(event.target)) event.stopImmediatePropagation();
++  }, true);
++  const keepTextDrag = (event: MouseEvent) => {
++    if (!event.isTrusted || event.button !== 0 || event.ctrlKey || event.altKey || event.metaKey ||
++        ('pointerType' in event && event.pointerType !== 'mouse') || !isMessageText(event.target)) return;
++    event.stopImmediatePropagation();
++  };
++  window.addEventListener('pointerdown', keepTextDrag, true);
++  window.addEventListener('mousedown', keepTextDrag, true);
++  const preserveSelection = (event: MouseEvent) => {
++    if (!event.isTrusted || (event.type !== 'contextmenu' && event.button !== 2)) return;
++    const selection = readSelection();
++    if (!selection) return;
++    const range = selection.getRangeAt(0);
++    if (!(event.target instanceof Element) || !range.intersectsNode(event.target)) return;
++    if (event.button === 2 && !Array.from(range.getClientRects()).some(rect =>
++      event.clientX >= rect.left && event.clientX <= rect.right &&
++      event.clientY >= rect.top && event.clientY <= rect.bottom)) return;
++    event.stopImmediatePropagation();
++  };
++  window.addEventListener('pointerdown', preserveSelection, true);
++  window.addEventListener('mousedown', preserveSelection, true);
++  window.addEventListener('contextmenu', preserveSelection, true);
++  window.addEventListener('copy', event => {
++    const selection = event.isTrusted && readSelection();
++    if (!selection || !event.clipboardData) return;
++    event.clipboardData.setData('text/plain', selection.toString());
++    event.preventDefault();
++    event.stopImmediatePropagation();
++  }, true);
++  window.addEventListener('keydown', event => {
++    if (!event.isTrusted || !event.ctrlKey || event.altKey || event.metaKey || event.shiftKey ||
++        event.key.toLowerCase() !== 'c' || !readSelection()) return;
++    event.stopImmediatePropagation();
++  }, true);
++}
++enableHelloChatSelection(".module-message__text, [data-hello-translation]", "input,textarea,select,button,a,[role=\"button\"],[contenteditable=\"true\"],[contenteditable=\"plaintext-only\"]");
++
++const cache = new Map<string, string>();
++type CacheRequest = (value: string | null | undefined) => void;
++const cacheLookups = new Map<string, Array<CacheRequest>>();
++let cacheRunning = false;
++
++function cachedChinese(text: string): Promise<string | null | undefined> {
++  return new Promise(resolve => {
++    const requests = cacheLookups.get(text) ?? [];
++    requests.push(resolve);
++    cacheLookups.set(text, requests);
++    if (!cacheRunning) {
++      cacheRunning = true;
++      setTimeout(flushCachedChinese, 10);
++    }
++  });
++}
++
++function flushCachedChinese(): void {
++  const texts: Array<string> = [];
++  let size = 0;
++  for (const text of cacheLookups.keys()) {
++    if (texts.length === 64 || size + text.length > 32000) break;
++    texts.push(text);
++    size += text.length;
++  }
++  const requests = texts.map(text => {
++    const callbacks = cacheLookups.get(text) ?? [];
++    cacheLookups.delete(text);
++    return callbacks;
++  });
++  void Promise.resolve().then(() => window.IPC.helloCachedChinese(texts)).then(
++    results => requests.forEach((items, index) => items.forEach(resolve =>
++      resolve(Array.isArray(results) ? (results[index] ?? null) : undefined))),
++    () => requests.forEach(items => items.forEach(resolve => resolve(undefined)))
++  ).finally(() => {
++    if (cacheLookups.size) setTimeout(flushCachedChinese, 10);
++    else cacheRunning = false;
++  });
++}
++
++const freshRequests = new Map<() => Promise<void>, boolean>();
++let freshActive = 0;
++
++function runVisibleTranslations(): void {
++  while (freshActive < 2) {
++    const next = Array.from(freshRequests).find(([, visible]) => visible)?.[0] ??
++      freshRequests.keys().next().value;
++    if (!next) break;
++    freshRequests.delete(next);
++    freshActive += 1;
++    void next().finally(() => {
++      freshActive -= 1;
++      runVisibleTranslations();
++    });
++  }
++}
++
++export function HelloTranslate({ text }: { text: string }): JSX.Element {
++  const needed = /[A-Za-z]/.test(text) && !/\p{Script=Han}/u.test(text);
++  const [translation, setTranslation] = useState<{ key: string; value: string } | null>(null);
++  const key = 'zh:' + text;
++  const result = translation?.key === key ? translation.value : '';
++  const container = useRef<HTMLSpanElement>(null);
++  const [visible, setVisible] = useState(false);
++  useEffect(() => {
++    if (!needed || !container.current) return;
++    const observer = new IntersectionObserver(([entry]) => setVisible(Boolean(entry?.isIntersecting)));
++    observer.observe(container.current);
++    return () => observer.disconnect();
++  }, [needed]);
++  const [error, setError] = useState(false);
++  const [retry, setRetry] = useState(0);
++  const translating = useRef(false);
++  const refreshAfterLoad = useRef(false);
++  useEffect(() => {
++    const refresh = () => {
++      if (!needed || result || text.length > 30000) return;
++      if (translating.current) {
++        refreshAfterLoad.current = true;
++      } else {
++        setRetry(x => x + 1);
++      }
++    };
++    window.addEventListener('hello-refresh-translation', refresh);
++    return () => window.removeEventListener('hello-refresh-translation', refresh);
++  }, [needed, result, text]);
++  useEffect(() => {
++    setError(false);
++    if (!needed || text.length > 30000) return;
++    let active = true;
++    const display = (value: string) => {
++      if (!active) return;
++      if (cache.size >= 2000) {
++        const oldest = cache.keys().next().value;
++        if (oldest !== undefined) cache.delete(oldest);
++      }
++      cache.set(key, value);
++      setError(false);
++      setTranslation({ key, value });
++    };
++    const translate = async () => {
++      if (!active) return;
++      translating.current = true;
++      try {
++        display(await window.IPC.helloTranslate(text, 'zh', retry > 0));
++      } catch {
++        if (active) {
++          if (refreshAfterLoad.current) setRetry(x => x + 1);
++          else setError(true);
++        }
++      } finally {
++        refreshAfterLoad.current = false;
++        translating.current = false;
++      }
++    };
++    let timer: ReturnType<typeof setTimeout>;
++    let cacheAttempts = 0;
++    const lookup = () => {
++      const value = cache.get(key);
++      if (value !== undefined) {
++        display(value);
++      } else if (retry > 0) {
++        // The shared /translate endpoint checks SQLite before selecting Azure.
++        freshRequests.set(translate, visible);
++        runVisibleTranslations();
++      } else {
++        void cachedChinese(text).then(cached => {
++          if (!active) return;
++          if (cached === undefined) {
++            if (++cacheAttempts < 2) timer = setTimeout(lookup, 1000);
++            else if (visible) {
++              setError(true);
++              timer = setTimeout(lookup, 5000);
++            }
++          } else if (typeof cached === 'string') {
++            display(cached);
++          } else if (visible) {
++            setError(false);
++            freshRequests.set(translate, visible);
++            runVisibleTranslations();
++          }
++        });
++      }
++    };
++    timer = setTimeout(lookup, 0);
++    return () => {
++      active = false;
++      clearTimeout(timer);
++      freshRequests.delete(translate);
++    };
++  }, [key, text, needed, visible, retry]);
++  if (!needed || text.length > 30000) return <span>{text}</span>;
++  return <span ref={container} data-hello-translation="" style={{display:'block',whiteSpace:'pre-wrap',userSelect:'text'}}>
++    {text}
++    {result && <span lang="zh-CN" style={{display:'block',marginTop:4,userSelect:'text'}}>{result}</span>}
++    {!result && !error && visible && <small role="status" style={{display:"block",fontSize:11,opacity:0.5}}>{text.length > 400 ? '正在翻译长消息…' : '翻译中…'}</small>}
++    {error && <span role="status" style={{display:'block',fontSize:12,marginTop:4}}>
++      暂时无法翻译。请确认 HELLO-118 主窗口已启动。 <button type="button" onClick={() => setRetry(x => x + 1)}>重试中文</button>
++    </span>}
++  </span>;
++}
+diff --git a/ts/components/StoryViewsNRepliesModal.dom.tsx b/ts/components/StoryViewsNRepliesModal.dom.tsx
+index 338bebc..21584f3 100644
+--- a/ts/components/StoryViewsNRepliesModal.dom.tsx
++++ b/ts/components/StoryViewsNRepliesModal.dom.tsx
+@@ -291,5 +291,5 @@ export function StoryViewsNRepliesModal({
+                 inputApiRef.current?.reset();
+                 shouldScrollToBottomRef.current = true;
+-                onReply(...args);
++                onReply(args[0], args[1], args[2]);
+               }}
+               onTextTooLong={onTextTooLong}
+diff --git a/ts/components/conversation/ConversationHeader.dom.tsx b/ts/components/conversation/ConversationHeader.dom.tsx
+index d0d1fcb..24de6f6 100644
+--- a/ts/components/conversation/ConversationHeader.dom.tsx
++++ b/ts/components/conversation/ConversationHeader.dom.tsx
+@@ -356,4 +356,7 @@ export const ConversationHeader = memo(function ConversationHeader({
+         <AxoDragRegion.Root>
+           <div className="module-ConversationHeader">
++            <button type="button" style={{ marginInline: 8, fontSize: 12 }} onClick={() => window.dispatchEvent(new Event('hello-refresh-translation'))}>刷新中文</button>
++            <button type="button" style={{ marginInline: 8, fontSize: 12 }} onClick={() => { void window.IPC.helloExportChats(conversation.id).catch(() => window.alert('未能导出 Signal 聊天。')); }}>Export all chat</button>
++            <button type="button" style={{ marginInline: 8, fontSize: 12 }} onClick={() => { void window.IPC.helloCheckSignalUpdate().catch(() => undefined); }}>Check for updates</button>
+             <HeaderContent
+               conversation={conversation}
+diff --git a/ts/components/conversation/MessageBody.dom.tsx b/ts/components/conversation/MessageBody.dom.tsx
+index 06be3a5..f6181ed 100644
+--- a/ts/components/conversation/MessageBody.dom.tsx
++++ b/ts/components/conversation/MessageBody.dom.tsx
+@@ -9,5 +9,6 @@ import type { HydratedBodyRangesType } from '../../types/BodyRange.std.ts';
+ import type { LocalizerType } from '../../types/Util.std.ts';
+ import { MessageTextRenderer } from './MessageTextRenderer.dom.tsx';
+-import type { RenderLocation } from './MessageTextRenderer.dom.tsx';
++import { RenderLocation } from './MessageTextRenderer.dom.tsx';
++import { HelloTranslate } from '../HelloTranslate.dom.tsx';
+ import { UserText } from '../UserText.dom.tsx';
+ import { shouldLinkifyMessage } from '../../types/LinkPreview.std.ts';
+@@ -170,5 +171,5 @@ export function MessageBody({
+       )}
+ 
+-      <MessageTextRenderer
++      {renderLocation === RenderLocation.Timeline && !bodyRanges?.length && !textAttachment && !onIncreaseTextLength && text.trim() && !/https?:\/\//i.test(text) ? <HelloTranslate key={text} text={text} /> : <MessageTextRenderer
+         bodyRanges={bodyRanges ?? []}
+         direction={direction}
+@@ -185,5 +186,5 @@ export function MessageBody({
+         renderLocation={renderLocation}
+         textLength={text.length}
+-      />
++      />}
+ 
+       {endNotification}
+diff --git a/ts/fs-xattr.d.ts b/ts/fs-xattr.d.ts
+new file mode 100644
+index 0000000..abeba33
+--- /dev/null
++++ b/ts/fs-xattr.d.ts
+@@ -0,0 +1,8 @@
++// SPDX-License-Identifier: AGPL-3.0-only
++declare module 'fs-xattr' {
++  export function setAttribute(
++    path: string,
++    name: string,
++    value: string | Buffer
++  ): Promise<void>;
++}
+diff --git a/ts/models/conversations.preload.ts b/ts/models/conversations.preload.ts
+index 0c8a2b8..8b068d1 100644
+--- a/ts/models/conversations.preload.ts
++++ b/ts/models/conversations.preload.ts
+@@ -2,4 +2,5 @@
+ // SPDX-License-Identifier: AGPL-3.0-only
+ 
++import { hasHanAttachmentCaption } from '../util/helloAttachmentCaption.dom.ts';
+ import lodash from 'lodash';
+ import { v4 as generateGuid } from 'uuid';
+@@ -4420,4 +4421,8 @@ export class ConversationModel {
+     } = {}
+   ): Promise<MessageAttributesType | undefined> {
++    if (hasHanAttachmentCaption(body, attachments)) {
++      window.alert('附件说明含有汉字。请修改后再手动发送。');
++      throw new Error('Chinese attachment caption blocked');
++    }
+     if (this.isGroupV1AndDisabled()) {
+       return;
+diff --git a/ts/state/ducks/composer.preload.ts b/ts/state/ducks/composer.preload.ts
+index db6622a..24df8b4 100644
+--- a/ts/state/ducks/composer.preload.ts
++++ b/ts/state/ducks/composer.preload.ts
+@@ -2,4 +2,5 @@
+ // SPDX-License-Identifier: AGPL-3.0-only
+ 
++import { hasHanAttachmentCaption } from '../../util/helloAttachmentCaption.dom.ts';
+ import { filename } from 'pathe/utils';
+ import lodash from 'lodash';
+@@ -701,4 +702,8 @@ function sendMultiMediaMessage(
+ > {
+   return async (dispatch, getState) => {
++    if (hasHanAttachmentCaption(options.message, options.draftAttachments)) {
++      window.alert('附件说明含有汉字。请修改后再手动发送。');
++      return;
++    }
+     const conversation = window.ConversationController.get(conversationId);
+     if (!conversation) {
+diff --git a/ts/state/smart/ForwardMessagesModal.preload.tsx b/ts/state/smart/ForwardMessagesModal.preload.tsx
+index 678e248..7735b41 100644
+--- a/ts/state/smart/ForwardMessagesModal.preload.tsx
++++ b/ts/state/smart/ForwardMessagesModal.preload.tsx
+@@ -139,4 +139,9 @@ function SmartForwardMessagesModalInner({
+     ) => {
+       try {
++        if (finalDrafts.some(draft => /[\p{Script=Han}\u3007]/u.test(draft.messageBody ?? ''))) {
++          window.alert('请将转发内容改为英文，再手动转发。');
++          return;
++        }
++
+         const messages = await Promise.all(
+           finalDrafts.map(async (draft): Promise<ForwardMessageData> => {
+diff --git a/ts/util/helloAttachmentCaption.dom.ts b/ts/util/helloAttachmentCaption.dom.ts
+new file mode 100644
+index 0000000..c008a38
+--- /dev/null
++++ b/ts/util/helloAttachmentCaption.dom.ts
+@@ -0,0 +1,10 @@
++export function hasHanAttachmentCaption(
++  body: string | undefined,
++  attachments: ReadonlyArray<object> | undefined
++): boolean {
++  const han = /[\p{Script=Han}\u3007]/u;
++  return Boolean(
++    attachments?.length &&
++    (han.test(body ?? '') || attachments.some(item => 'caption' in item && typeof item.caption === 'string' && han.test(item.caption)))
++  );
++}
+diff --git a/ts/window.d.ts b/ts/window.d.ts
+index 2293eeb..b177888 100644
+--- a/ts/window.d.ts
++++ b/ts/window.d.ts
+@@ -42,4 +42,8 @@ import type { MenuOptionsType } from './types/menu.std.ts';
+ 
+ export type IPCType = {
++  helloCachedChinese: (texts: Array<string>) => Promise<Array<string | null>>;
++  helloExportChats: (conversationId: string) => Promise<void>;
++  helloTranslate: (text: string, target: string, preferAzure?: boolean) => Promise<string>;
++  helloCheckSignalUpdate: () => Promise<void>;
+   addSetupMenuItems: () => void;
+   clearAllWindowsNotifications: () => Promise<void>;
+diff --git a/ts/windows/main/phase0-sandbox.sandbox.ts b/ts/windows/main/phase0-sandbox.sandbox.ts
+index fe45939..d3cd691 100644
+--- a/ts/windows/main/phase0-sandbox.sandbox.ts
++++ b/ts/windows/main/phase0-sandbox.sandbox.ts
+@@ -50,4 +50,8 @@ function addIpcListener(
+ 
+ const IPC: IPCType = {
++  helloCachedChinese: texts => ipc.invoke('hello:cached-chinese', texts),
++  helloExportChats: conversationId => ipc.invoke('hello:export-chats', conversationId),
++  helloTranslate: (text, target, preferAzure) => ipc.invoke('hello:translate', text, target, preferAzure),
++  helloCheckSignalUpdate: () => ipc.invoke('hello:check-signal-update'),
+   addSetupMenuItems: () => ipc.send('add-setup-menu-items'),
+   clearAllWindowsNotifications: async () => {

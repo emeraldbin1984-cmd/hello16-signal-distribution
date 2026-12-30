@@ -1,0 +1,79 @@
+name: Signal Windows compatibility
+on:
+  schedule:
+    - cron: '33 3 * * *'
+  workflow_dispatch:
+    inputs:
+      rebuild:
+        description: Rebuild even if this release has already been attempted
+        type: boolean
+        default: false
+permissions: {}
+concurrency:
+  group: hello16-signal
+  cancel-in-progress: false
+jobs:
+  detect:
+    if: github.repository == 'emeraldbin1984-cmd/hello16-signal-distribution' && vars.SIGNAL_CI_ENABLED == 'true' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    permissions:
+      actions: read
+      contents: read
+    outputs:
+      tag: ${{ steps.check.outputs.tag }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FORCE: ${{ inputs.rebuild }}
+        run: node detect.mjs
+  build:
+    needs: detect
+    if: needs.detect.outputs.tag != ''
+    name: Build ${{ needs.detect.outputs.tag }}
+    runs-on: windows-2025
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    env:
+      SIGNAL_TAG: ${{ needs.detect.outputs.tag }}
+      CI: 'true'
+      SIGNAL_ENV: production
+      CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - name: Fetch official stable source without credentials
+        shell: pwsh
+        id: fetch
+        run: |
+          if ($env:SIGNAL_TAG -cnotmatch '^v[0-9]+\.[0-9]+\.[0-9]+$') {throw 'Unexpected tag'}
+          git -c core.autocrlf=false clone -q --depth=1 --branch $env:SIGNAL_TAG https://github.com/signalapp/Signal-Desktop.git D:\sg
+          if ($LASTEXITCODE) {throw 'Clone failed'}
+          git -C D:\sg config core.autocrlf false
+          $manifest=Get-Content D:\sg\package.json -Raw | ConvertFrom-Json
+          if ('v'+$manifest.version -ne $env:SIGNAL_TAG) {throw 'Source mismatch'}
+          $v=$manifest.devEngines.runtime.version
+          if ($v -notmatch '^\d+\.\d+\.\d+$') {throw 'Check upstream Node version'}
+          "node=$v" >> $env:GITHUB_OUTPUT
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
+        with:
+          node-version: ${{ steps.fetch.outputs.node }}
+          package-manager-cache: false
+      - name: Compile and test all three editions
+        shell: pwsh
+        run: ./build.ps1 -Source D:\sg
+      - name: Unsigned candidates, retained for one day
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: hello16-${{ env.SIGNAL_TAG }}-win64
+          path: deliver/*.7z
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
+

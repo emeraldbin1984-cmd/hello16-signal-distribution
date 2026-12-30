@@ -1,0 +1,34 @@
+import fs from 'node:fs';
+const env=process.env;
+async function get(path,local=false){
+ const headers={'User-Agent':'hello16-signal-ci','Accept':'application/vnd.github+json'};
+ if(local) headers.Authorization='Bearer '+env.GH_TOKEN;
+ const res=await fetch('https://api.github.com/repos/'+(local?env.GITHUB_REPOSITORY:'signalapp/Signal-Desktop')+'/'+path,{headers,redirect:'error',signal:AbortSignal.timeout(15000)});
+ if(!res.ok)throw Error('GitHub release/history query failed: '+res.status);
+ return res.json();
+}
+const r=await get('releases/latest');
+if(r.draft||r.prerelease||!/^v\d+\.\d+\.\d+$/.test(r.tag_name))throw Error('Expected stable Signal version');
+const now=new Date(),month=now.toISOString().slice(0,7);
+const mac=env.PLATFORM==='mac';
+const max=mac?120:300, reserve=mac?40:60;
+const history=await get('actions/workflows/'+(mac?'mac':'signal')+'.yml/runs?per_page=100&branch=main',true);
+let count=0,seen=false;
+for(const run of history.workflow_runs){
+ if(String(run.id)===env.GITHUB_RUN_ID)continue;
+ if(run.created_at.slice(0,7)!==month && (seen || count>0))break;
+ const jobs=await get('actions/runs/'+run.id+'/jobs?filter=all&per_page=100',true);
+ for(const job of jobs.jobs){
+  if(!/^Build v[0-9]+\.[0-9]+\.[0-9]+$/.test(job.name)||job.conclusion==='skipped')continue;
+  if(job.name==='Build '+r.tag_name) seen=true;
+  if(run.created_at.startsWith(month)){
+   const duration=Date.parse(job.completed_at)-Date.parse(job.started_at);
+   count+=Number.isFinite(duration)&&duration>0 ? Math.ceil(duration/60000) : reserve;
+  }
+ }
+ if(run.created_at.slice(0,7)!==month && jobs.jobs.some(j=>j.name.startsWith('Build v')))break;
+}
+const note=count+reserve>max?'Monthly build cap reached':seen&&env.FORCE!=='true'?'Already attempted. To retry, run manually with rebuild enabled.':'Build requested';
+console.log(r.tag_name,note,'Used minutes / ceiling:',count,max);
+fs.appendFileSync(env.GITHUB_STEP_SUMMARY,'Signal '+r.tag_name+' — '+note+'\n');
+if(count+reserve<=max&&(!seen||env.FORCE==='true'))fs.appendFileSync(env.GITHUB_OUTPUT,'tag='+r.tag_name+'\n');

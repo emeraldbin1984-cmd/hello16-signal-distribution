@@ -1,0 +1,73 @@
+name: Publish Signal updates
+on:
+  workflow_run:
+    workflows: [Signal Windows compatibility, Signal Mac arm64 compatibility]
+    types: [completed]
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      run:
+        description: Successful compatibility workflow run ID
+        type: string
+        required: true
+permissions: {}
+jobs:
+  publish:
+    if: github.repository == 'emeraldbin1984-cmd/hello16-signal-distribution' && github.ref == 'refs/heads/main' && (github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+      actions: read
+    env:
+      RUN: ${{ inputs.run || github.event.workflow_run.id }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Validate build origin and publish only the verified archive
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$RUN" =~ ^[0-9]+$ ]]
+          r="$GITHUB_REPOSITORY"
+          [[ "$(gh api "repos/$r" --jq .private)" == false ]]
+          gh api "repos/$r/actions/runs/$RUN" > run.json
+          jq -e --arg r "$r" '.conclusion=="success" and .head_branch=="main" and .head_repository.full_name==$r and (.event=="schedule" or .event=="workflow_dispatch")' run.json
+          case "$(jq -r .path run.json)" in
+            .github/workflows/signal.yml) platform=win64; suffix=.7z ;;
+            .github/workflows/mac.yml) platform=mac-arm64; suffix=-arm64.tar.xz ;;
+            *) exit 1 ;;
+          esac
+          sha=$(jq -r .head_sha run.json)
+          gh api "repos/$r/actions/runs/$RUN/artifacts" > artifacts.json
+          if [[ $(jq .total_count artifacts.json) == 0 ]]; then echo "No new build"; exit 0; fi
+          jq -e '.total_count==1 and .artifacts[0].expired==false' artifacts.json
+          name=$(jq -r '.artifacts[0].name' artifacts.json)
+          [[ "$name" =~ ^hello16-v([0-9]+\.[0-9]+\.[0-9]+)-$platform$ ]]
+          version=${BASH_REMATCH[1]}
+          gh api "repos/$r/actions/runs/$RUN/jobs" | jq -e --arg j "Build v$version" 'any(.jobs[]; .name==$j and .conclusion=="success")'
+          tag="signal-$platform-v$version"
+          if gh release view "$tag" -R "$r" >/dev/null 2>&1; then echo "Already published"; exit 0; fi
+          id=$(jq -r '.artifacts[0].id' artifacts.json)
+          digest=$(jq -r '.artifacts[0].digest' artifacts.json)
+          gh api "repos/$r/actions/artifacts/$id/zip" > candidate.zip
+          echo "${digest#sha256:}  candidate.zip" | sha256sum -c -
+          asset="Signal-$version$suffix"
+          [[ "$(unzip -Z1 candidate.zip)" == "$asset" ]]
+          unzip -p candidate.zip "$asset" > "$asset"
+          hash=$(sha256sum "$asset" | cut -d' ' -f1)
+          printf '%s\n' "$platform" "$version" "$asset" "$hash" > update.txt
+          echo "tag=$tag" >> "$GITHUB_ENV"
+          echo "sha=$sha" >> "$GITHUB_ENV"
+          echo "asset=$asset" >> "$GITHUB_ENV"
+          echo "version=$version" >> "$GITHUB_ENV"
+      - name: Sign the platform and archive digest
+        if: env.asset != ''
+        env:
+          RELEASE_KEY: ${{ secrets.SIGNAL_RELEASE_KEY }}
+        run: |
+          node -e 'const fs=require("node:fs"),crypto=require("node:crypto");fs.writeFileSync("update.sig",crypto.sign(null,fs.readFileSync("update.txt"),process.env.RELEASE_KEY).toString("base64"))'
+      - name: Publish the binary and corresponding source links
+        if: env.asset != ''
+        run: |
+          printf 'Unofficial modified Signal Desktop. AGPLv3. Mac builds are unsigned test candidates.\n\nCorresponding source (both parts required)\n- [Upstream Signal Desktop](https://github.com/signalapp/Signal-Desktop/archive/refs/tags/v%s.tar.gz)\n- [Modifications and build instructions](https://github.com/%s/tree/%s)\n\n[Build checks](https://github.com/%s/actions/runs/%s)\n' "$version" "$GITHUB_REPOSITORY" "$sha" "$GITHUB_REPOSITORY" "$RUN" > notes.md
+          gh release create "$tag" "$asset" update.txt update.sig --repo "$GITHUB_REPOSITORY" --target "$sha" --latest=false --title "$tag" --notes-file notes.md
